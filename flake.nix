@@ -51,7 +51,7 @@
         # 3. Define a development shell
         devShells.default = pkgs.mkShell {
           packages = [ 
-            (python.withPackages (ps: [ ps.pip ] ++ (with ps; propagatedBuildInputs self.packages.${system}.paperbot)))
+            (python.withPackages (ps: [ ps.pip ] ++ self.packages.${system}.paperbot.propagatedBuildInputs))
           ];
         };
       });
