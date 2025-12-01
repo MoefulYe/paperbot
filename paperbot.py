@@ -22,10 +22,12 @@ import signal
 import time
 import random
 import argparse
-import httpx  # <--- 新增这一行
 import logging
+import httpx  # <--- 新增这一行
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Dict, Any, List, Optional, Tuple
+import threading
 
 # --- 1. Dependency Check ---
 try:
@@ -70,6 +72,9 @@ class UI:
 SCRIPT_NAME = Path(__file__).name
 DEFAULT_LIMIT = 10
 DEFAULT_TIMEOUT = 30
+DEFAULT_WORKERS = 1
+CSV_COLUMNS = ["Seq", "Title", "Author", "Year", "Abstract", "Citations", "Link", "TaskID"]
+STOP_EVENT = threading.Event()
 
 logging.basicConfig(level=logging.WARNING, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("ScholarScraper")
@@ -96,13 +101,17 @@ proxy = "http://127.0.0.1:7890"
 
 # [Optional] Default limit of papers to fetch per task.
 # - Default: 10
-limit = 30
+limit = 10
 
 # [Optional] Resume capability.
 # - true: Checks if output file exists; skips papers with titles that are already saved.
 # - false: Always attempts to fetch, potentially creating duplicates or overwriting.
 # - Default: true (in CLI) / false (in Logic)
 resume = true
+
+# [Optional] Number of parallel workers in batch mode.
+# - Default: 1 (sequential). Increase to run multiple tasks concurrently.
+workers = 3
 
 # [Optional] Save interval.
 # - Writes data to disk every N papers. Prevents total data loss if script crashes.
@@ -129,6 +138,7 @@ fetch_abstract = false
 # [Task Scope]
 # List of specific scraping tasks. Task settings override global settings.
 # ------------------------------------------------------------
+# You can use `[[task]]` (preferred) or `[[tasks]]` as an alias.
 
 [[task]]
 # [Required] Unique identifier for the task.
@@ -163,9 +173,9 @@ def cleanup(signum=None, frame=None):
     if signum:
         sys.stderr.write("\n")
         tqdm.write(f"{UI.C_WARN}{UI.I_FAIL} Signal {signum} received. Terminating safely...{UI.RESET}")
+    STOP_EVENT.set()
     logging.shutdown()
-    if signum:
-        sys.exit(128 + signum)
+    raise KeyboardInterrupt
 
 signal.signal(signal.SIGINT, cleanup)
 signal.signal(signal.SIGTERM, cleanup)
@@ -173,28 +183,51 @@ signal.signal(signal.SIGTERM, cleanup)
 # --- 5. Core Logic ---
 
 
-def load_existing_titles(file_path: Path) -> set:
-    """Read CSV file (UTF-8)"""
+def load_existing_progress(file_path: Path) -> Tuple[set, int, int]:
+    """Return existing titles, last sequence number, and total rows."""
     if not file_path.exists():
-        return set()
+        return set(), 0, 0
     try:
-        # Standard UTF-8 for Linux
         df = pd.read_csv(file_path, encoding='utf-8')
-        if 'Title' in df.columns:
-            return set(df['Title'].astype(str).str.strip().values)
     except Exception:
-        pass 
-    return set()
+        return set(), 0, 0
+
+    # Backfill sequence column for legacy files so appends stay aligned.
+    if 'Seq' not in df.columns:
+        try:
+            df.insert(0, 'Seq', range(1, len(df) + 1))
+            df.to_csv(file_path, index=False, encoding='utf-8')
+        except Exception:
+            pass
+
+    titles = set(df['Title'].astype(str).str.strip().values) if 'Title' in df.columns else set()
+    last_seq = int(df['Seq'].max()) if 'Seq' in df.columns and not df.empty else len(df)
+    return titles, last_seq, len(df)
 
 def append_to_file(new_data: List[Dict], file_path: Path):
     """Write to CSV file (UTF-8)"""
-    if not new_data: return
+    if not new_data:
+        return
     df = pd.DataFrame(new_data)
+    for col in CSV_COLUMNS:
+        if col not in df.columns:
+            df[col] = None
+    df = df[CSV_COLUMNS]
     
     if not file_path.parent.exists():
         file_path.parent.mkdir(parents=True, exist_ok=True)
 
     try:
+        if file_path.exists():
+            try:
+                header_df = pd.read_csv(file_path, nrows=0, encoding='utf-8')
+                if 'Seq' not in header_df.columns:
+                    full_df = pd.read_csv(file_path, encoding='utf-8')
+                    full_df.insert(0, 'Seq', range(1, len(full_df) + 1))
+                    full_df.to_csv(file_path, index=False, encoding='utf-8')
+            except Exception:
+                pass
+
         if not file_path.exists():
             # New file: Write header, UTF-8
             df.to_csv(file_path, index=False, encoding='utf-8')
@@ -204,9 +237,32 @@ def append_to_file(new_data: List[Dict], file_path: Path):
     except Exception as e:
         tqdm.write(f"{UI.C_ERR}{UI.I_FAIL} Failed to save file: {e}{UI.RESET}")
 
-def validate_toml_structure(config: Dict[str, Any]) -> None:
-    if 'task' in config and not isinstance(config['task'], list):
-        raise ValueError("TOML Error: 'task' must be a list ([[task]]).")
+def validate_toml_structure(config: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Validate and normalize task list structure from TOML config."""
+    task_key = None
+    for candidate in ('task', 'tasks'):
+        if candidate in config:
+            task_key = candidate
+            break
+
+    if task_key and task_key != 'task':
+        config['task'] = config.pop(task_key)
+
+    tasks = config.get('task', [])
+
+    if tasks and not isinstance(tasks, list):
+        raise ValueError("TOML Error: 'task' must be an array of tables ([[task]]).")
+
+    if 'workers' in config and not isinstance(config['workers'], int):
+        raise ValueError("TOML Error: 'workers' must be an integer.")
+
+    for idx, entry in enumerate(tasks):
+        if not isinstance(entry, dict):
+            raise ValueError(f"TOML Error: task #{idx + 1} must be a table/object.")
+        if 'query' not in entry or 'name' not in entry:
+            raise ValueError(f"TOML Error: task #{idx + 1} requires both 'name' and 'query'.")
+
+    return tasks
 
 def merge_config(global_conf: Dict[str, Any], task_conf: Dict[str, Any]) -> Dict[str, Any]:
     merged = {
@@ -247,20 +303,34 @@ def fetch_task_data(config: Dict[str, Any], position: int = 0, leave_bar: bool =
     
     existing_titles = set()
     total_saved = 0
+    last_seq = 0
+    next_seq = 1
+    existing_rows = 0
+
+    if output_path:
+        titles, last_seq, existing_rows = load_existing_progress(output_path)
+        next_seq = last_seq + 1
+        if resume:
+            existing_titles = titles
+            total_saved = existing_rows
     
     # Resume Check
-    if resume and output_path and output_path.exists():
-        existing_titles = load_existing_titles(output_path)
-        total_saved = len(existing_titles)
+    if resume and total_saved:
         if total_saved >= limit:
             tqdm.write(f"{UI.C_WARN}{UI.I_SKIP}[{task_name}] Completed ({total_saved}/{limit}). Skipping.{UI.RESET}")
             return
         tqdm.write(f"{UI.C_INFO}{UI.I_SKIP}[{task_name}] Found {total_saved} records. Resuming...{UI.RESET}")
     
-    remaining_limit = limit - total_saved
+    remaining_limit = max(0, limit - total_saved)
+    if remaining_limit == 0:
+        tqdm.write(f"{UI.C_WARN}{UI.I_SKIP}[{task_name}] Limit reached. Skipping.{UI.RESET}")
+        return
     current_results = []
     
     try:
+        if STOP_EVENT.is_set():
+            return
+
         search_query = scholarly.search_pubs(query)
         bar_format = "{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]"
         desc_str = f"{UI.C_TITLE}{UI.I_SEARCH} {task_name}{UI.RESET}"
@@ -269,7 +339,11 @@ def fetch_task_data(config: Dict[str, Any], position: int = 0, leave_bar: bool =
                   leave=leave_bar, unit="pubs", dynamic_ncols=True, bar_format=bar_format) as pbar:
             
             new_count = 0
+            seq_counter = next_seq
             for pub in search_query:
+                if STOP_EVENT.is_set():
+                    break
+
                 if (total_saved + new_count) >= limit:
                     break
                 
@@ -299,6 +373,7 @@ def fetch_task_data(config: Dict[str, Any], position: int = 0, leave_bar: bool =
                     except: pass
 
                 current_results.append({
+                    'Seq': seq_counter,
                     'Title': title,
                     'Author': ", ".join(bib.get('author', [])),
                     'Year': pub_year,
@@ -308,6 +383,7 @@ def fetch_task_data(config: Dict[str, Any], position: int = 0, leave_bar: bool =
                     'TaskID': task_name
                 })
                 
+                seq_counter += 1
                 new_count += 1
                 pbar.update(1)
                 
@@ -322,6 +398,10 @@ def fetch_task_data(config: Dict[str, Any], position: int = 0, leave_bar: bool =
             if current_results:
                 append_to_file(current_results, output_path)
 
+    except KeyboardInterrupt:
+        if current_results:
+            append_to_file(current_results, output_path)
+        raise
     except Exception as e:
         logger.error(f"Task {task_name} interrupted: {e}")
         tqdm.write(f"{UI.C_ERR}{UI.I_FAIL} Task Error: {e}{UI.RESET}")
@@ -350,6 +430,7 @@ def main():
     parser.add_argument('--max_year', type=int, help="Maximum year")
     parser.add_argument('--abstract', action='store_true', help="Fetch abstracts (slower)")
     parser.add_argument('--timeout', type=int, default=DEFAULT_TIMEOUT, help="Request timeout")
+    parser.add_argument('-w', '--workers', type=int, help="Parallel workers in batch mode")
 
     args = parser.parse_args()
     
@@ -384,28 +465,48 @@ def main():
                 with open(batch_file, 'r', encoding='utf-8') as f:
                     config = toml.load(f)
 
-            validate_toml_structure(config)
+            tasks = validate_toml_structure(config)
 
-            global_conf = {k: v for k, v in config.items() if k != 'task'}
+            global_conf = {k: v for k, v in config.items() if k not in ('task', 'workers')}
             
-            tasks = config.get('task', [])
-            if not tasks: return
+            if not tasks:
+                tqdm.write(f"{UI.C_WARN}No tasks found in config. Nothing to do.{UI.RESET}")
+                return
+
+            configured_workers = args.workers if args.workers is not None else config.get('workers')
+            workers = configured_workers if configured_workers is not None else DEFAULT_WORKERS
+            workers = max(1, min(int(workers), len(tasks)))
 
             print(f"\n{UI.C_OK}🚀 Starting batch processing for {len(tasks)} tasks...{UI.RESET}\n")
             
             with tqdm(total=len(tasks), desc=f"{UI.BRIGHT}Total Progress{UI.RESET}", position=0, 
                       unit="task", dynamic_ncols=True, 
                       bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} tasks") as global_pbar:
-                
-                for i, task_raw in enumerate(tasks):
-                    final_conf = merge_config(global_conf, task_raw)
-                    out_path = determine_output_path(global_conf.get('output', './results'), task_raw)
-                    
-                    fetch_task_data(final_conf, position=1, leave_bar=False, output_path=out_path)
-                    global_pbar.update(1)
-                    
-                    if i < len(tasks) - 1:
-                        time.sleep(random.uniform(2, 4))
+
+                if workers == 1:
+                    for i, task_raw in enumerate(tasks):
+                        final_conf = merge_config(global_conf, task_raw)
+                        out_path = determine_output_path(global_conf.get('output', './results'), task_raw)
+                        
+                        fetch_task_data(final_conf, position=1, leave_bar=False, output_path=out_path)
+                        global_pbar.update(1)
+                        
+                        if i < len(tasks) - 1:
+                            time.sleep(random.uniform(2, 4))
+                else:
+                    with ThreadPoolExecutor(max_workers=workers) as executor:
+                        futures = []
+                        for i, task_raw in enumerate(tasks):
+                            final_conf = merge_config(global_conf, task_raw)
+                            out_path = determine_output_path(global_conf.get('output', './results'), task_raw)
+                            futures.append(executor.submit(fetch_task_data, final_conf, i + 1, False, out_path))
+
+                        for future in as_completed(futures):
+                            global_pbar.update(1)
+                            try:
+                                future.result()
+                            except Exception as e:
+                                logger.error(f"Task failed: {e}")
 
             print(f"\n{UI.C_OK}{UI.I_OK} All tasks finished! {UI.RESET}")
 
